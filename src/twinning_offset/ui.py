@@ -1,19 +1,18 @@
 # Maya 2026+ (Python 3)
-# Minimal UI v4: Offsets list + integer frame editing (+/-1, +/-3, reset).
-# Keys stay put; evaluation time shifts by rerouting animCurve.input.
+# Minimal UI v2: Create offset group + auto-sync selected TOG_offset_* holder.
+# + Added: Delete ALL offsets (restore animCurves, delete TOG nodes).
 
 from __future__ import annotations
 import maya.cmds as cmds
 
 WC_NAME = "twinningOffsetWorkspaceControl"
-WIN_TITLE = "Overlap Offset (v4)"
+WIN_TITLE = "Overlap Offset (v2)"
 
 _UI = {
     "holder_text": None,
-    "offset_int": None,
+    "offset_field": None,
     "current_holder": None,
     "script_job_id": None,
-    "group_list": None,
 }
 
 
@@ -30,7 +29,7 @@ def _descendants_inclusive(root: str) -> list[str]:
 
 
 def _find_animcurves_for_nodes(nodes: list[str]) -> set[str]:
-    """Robust animCurve finder: skip invalid plugs (common on constraint-heavy rigs)."""
+    """Find animCurve nodes driving keyable attrs on the given transforms (robust to invalid plugs)."""
     curves: set[str] = set()
     nodes = cmds.ls(nodes, type="transform") or []
     for n in nodes:
@@ -48,7 +47,6 @@ def _find_animcurves_for_nodes(nodes: list[str]) -> set[str]:
 
 
 def _is_safe_time_source(src_plug: str) -> bool:
-    """Skip curves already time-warped by some custom setup; allow time1 or no source."""
     if not src_plug:
         return True
     if "time1.outTime" in src_plug:
@@ -60,23 +58,25 @@ def _is_safe_time_source(src_plug: str) -> bool:
         if node in seen:
             break
         seen.add(node)
+
         upstream = cmds.listConnections(node, s=True, d=False, plugs=True) or []
         if any("time1.outTime" in p for p in upstream):
             return True
         if not upstream:
             break
         node = upstream[0].split(".")[0]
+
     return False
 
 
 def _create_offset_group(root_ctrl: str) -> str | None:
-    """Create/reuse an offset group for root_ctrl + descendants; returns holder name."""
     if not root_ctrl or not cmds.objExists(root_ctrl):
-        cmds.warning("Select a control (transform) to create an offset group.")
+        cmds.warning("Select a control (transform) first.")
         return None
 
     group_nodes = _descendants_inclusive(root_ctrl)
     curves = sorted(_find_animcurves_for_nodes(group_nodes))
+
     if not curves:
         cmds.warning("No animCurves found under selection. (Are those controls keyed?)")
         return None
@@ -89,7 +89,7 @@ def _create_offset_group(root_ctrl: str) -> str | None:
     if not cmds.objExists(holder_name):
         holder = cmds.spaceLocator(name=holder_name)[0]
         if not cmds.attributeQuery("offsetTime", node=holder, exists=True):
-            cmds.addAttr(holder, ln="offsetTime", at="time", keyable=True)
+            cmds.addAttr(holder, longName="offsetTime", attributeType="time", keyable=True)
             cmds.setAttr(f"{holder}.offsetTime", 0)
     else:
         holder = holder_name
@@ -113,7 +113,7 @@ def _create_offset_group(root_ctrl: str) -> str | None:
         src_plug = src[0] if src else ""
 
         # already ours
-        if src_plug.startswith(f"{adder}.output"):
+        if src_plug and src_plug.startswith(f"{adder}.output"):
             continue
 
         if not _is_safe_time_source(src_plug):
@@ -130,12 +130,75 @@ def _create_offset_group(root_ctrl: str) -> str | None:
             cmds.warning(f"Failed to reroute {c}: {e}")
 
     cmds.select(holder, replace=True)
-    print(f"[Overlap Offset] Group '{holder}' | Rerouted: {rerouted} | Skipped: {skipped}")
+
+    print(
+        f"[Overlap Offset] Created group for '{root_ctrl}'. "
+        f"Holder: {holder}.offsetTime | Rerouted: {rerouted} | Skipped: {skipped}"
+    )
     return holder
 
 
 # ----------------------------
-# Offset group discovery
+# Cleanup
+# ----------------------------
+
+def _delete_all_offsets(*_):
+    """
+    Restore animCurve.input back to time1.outTime for any curves driven by TOG_timeAdd_*,
+    then delete TOG_timeAdd_* nodes and TOG_offset_* holders.
+    """
+    adders = cmds.ls("TOG_timeAdd_*") or []
+    holders = cmds.ls("TOG_offset_*", type="transform") or []
+
+    restored = 0
+    disconnected = 0
+
+    # 1) restore animCurve inputs
+    for adder in adders:
+        if not cmds.objExists(f"{adder}.output"):
+            continue
+
+        driven = cmds.listConnections(f"{adder}.output", s=False, d=True, plugs=True) or []
+        for dst_plug in driven:
+            # We only expect animCurve*.input, but be safe
+            try:
+                if cmds.isConnected(f"{adder}.output", dst_plug):
+                    cmds.disconnectAttr(f"{adder}.output", dst_plug)
+                    disconnected += 1
+            except Exception:
+                continue
+
+            # Reconnect time1.outTime to animCurve.input
+            try:
+                if cmds.objExists(dst_plug) and not cmds.isConnected("time1.outTime", dst_plug):
+                    cmds.connectAttr("time1.outTime", dst_plug, force=True)
+                    restored += 1
+            except Exception:
+                # Some curves may have had a more complex original input (unitConversion/timewarp).
+                # We keep it simple for now; those would require storing original connections.
+                continue
+
+    # 2) delete adders and holders
+    deleted_nodes = 0
+    for n in adders + holders:
+        if cmds.objExists(n):
+            try:
+                cmds.delete(n)
+                deleted_nodes += 1
+            except Exception:
+                pass
+
+    # reset UI state
+    _set_current_holder(None)
+
+    print(
+        f"[Overlap Offset] Delete ALL: disconnected {disconnected}, restored {restored}, "
+        f"deleted {deleted_nodes} nodes."
+    )
+
+
+# ----------------------------
+# UI logic
 # ----------------------------
 
 def _is_offset_holder(node: str) -> bool:
@@ -148,93 +211,48 @@ def _is_offset_holder(node: str) -> bool:
     )
 
 
-def _scan_offset_holders() -> list[str]:
-    candidates = cmds.ls("TOG_offset_*", type="transform") or []
-    holders = [n for n in candidates if _is_offset_holder(n)]
-    holders.sort()
-    return holders
-
-
-def _get_offset_int(holder: str) -> int:
-    try:
-        v = float(cmds.getAttr(f"{holder}.offsetTime"))
-    except Exception:
-        v = 0.0
-    return int(round(v))
-
-
-def _format_holder_label(holder: str) -> str:
-    v = _get_offset_int(holder)
-    return f"{holder}   ({v:+d}f)"
-
-
-def _refresh_group_list(select_holder: str | None = None):
-    if not _UI["group_list"] or not cmds.control(_UI["group_list"], exists=True):
-        return
-
-    holders = _scan_offset_holders()
-    labels = [_format_holder_label(h) for h in holders]
-
-    cmds.textScrollList(_UI["group_list"], edit=True, removeAll=True)
-    if labels:
-        cmds.textScrollList(_UI["group_list"], edit=True, append=labels)
-
-    target = select_holder or _UI["current_holder"]
-    if target and target in holders:
-        idx = holders.index(target) + 1
-        cmds.textScrollList(_UI["group_list"], edit=True, selectIndexedItem=idx)
-
-
-# ----------------------------
-# UI logic
-# ----------------------------
-
 def _set_current_holder(holder: str | None):
     _UI["current_holder"] = holder
 
     if _UI["holder_text"] and cmds.control(_UI["holder_text"], exists=True):
-        cmds.text(_UI["holder_text"], edit=True, label=f"Editing: {holder or '<none>'}")
+        label = holder if holder else "<none>"
+        cmds.text(_UI["holder_text"], edit=True, label=f"Editing: {label}")
 
-    if _UI["offset_int"] and cmds.control(_UI["offset_int"], exists=True):
+    if _UI["offset_field"] and cmds.control(_UI["offset_field"], exists=True):
         if holder and cmds.objExists(f"{holder}.offsetTime"):
-            cmds.intField(_UI["offset_int"], edit=True, value=_get_offset_int(holder))
+            val = cmds.getAttr(f"{holder}.offsetTime")
+            cmds.floatField(_UI["offset_field"], edit=True, value=float(val))
         else:
-            cmds.intField(_UI["offset_int"], edit=True, value=0)
-
-    _refresh_group_list(select_holder=holder)
+            cmds.floatField(_UI["offset_field"], edit=True, value=0.0)
 
 
-def _apply_offset_int(value: int):
+def _apply_offset_value(value: float):
     holder = _UI["current_holder"]
     if not holder or not _is_offset_holder(holder):
-        cmds.warning("Pick an offset group from the list (or select a TOG_offset_* holder).")
+        cmds.warning("Select a TOG_offset_* holder to edit its offset.")
         return
-
-    v = int(value)
     try:
-        cmds.setAttr(f"{holder}.offsetTime", v)
+        cmds.setAttr(f"{holder}.offsetTime", float(value))
     except Exception as e:
         cmds.warning(f"Could not set offsetTime: {e}")
         return
 
-    if _UI["offset_int"] and cmds.control(_UI["offset_int"], exists=True):
-        cmds.intField(_UI["offset_int"], edit=True, value=v)
-
-    _refresh_group_list(select_holder=holder)
+    if _UI["offset_field"] and cmds.control(_UI["offset_field"], exists=True):
+        cmds.floatField(_UI["offset_field"], edit=True, value=float(value))
 
 
-def _on_offset_int_changed(*_):
-    val = cmds.intField(_UI["offset_int"], query=True, value=True)
-    _apply_offset_int(val)
+def _on_offset_field_changed(*_):
+    val = cmds.floatField(_UI["offset_field"], query=True, value=True)
+    _apply_offset_value(val)
 
 
-def _nudge_offset(delta: int, *_):
+def _nudge_offset(delta: float, *_):
     holder = _UI["current_holder"]
     if not holder or not _is_offset_holder(holder):
-        cmds.warning("Pick an offset group from the list (or select a TOG_offset_* holder).")
+        cmds.warning("Select a TOG_offset_* holder to edit its offset.")
         return
-    current = _get_offset_int(holder)
-    _apply_offset_int(current + int(delta))
+    current = float(cmds.getAttr(f"{holder}.offsetTime"))
+    _apply_offset_value(current + float(delta))
 
 
 def _on_create_clicked(*_):
@@ -244,21 +262,6 @@ def _on_create_clicked(*_):
         return
     holder = _create_offset_group(sel[0])
     _set_current_holder(holder)
-
-
-def _on_group_list_select(*_):
-    if not _UI["group_list"]:
-        return
-    sel = cmds.textScrollList(_UI["group_list"], query=True, selectItem=True) or []
-    if not sel:
-        return
-    holder = sel[0].split("   (", 1)[0]
-    if _is_offset_holder(holder):
-        _set_current_holder(holder)
-        try:
-            cmds.select(holder, replace=True)
-        except Exception:
-            pass
 
 
 def _on_selection_changed():
@@ -295,14 +298,14 @@ def show():
     if cmds.workspaceControl(WC_NAME, exists=True):
         cmds.deleteUI(WC_NAME)
 
-    cmds.workspaceControl(WC_NAME, label=WIN_TITLE, retain=False)
+    wc = cmds.workspaceControl(WC_NAME, label=WIN_TITLE, retain=False)
 
-    form = cmds.formLayout(parent=WC_NAME)
+    form = cmds.formLayout(parent=wc)
     col = cmds.columnLayout(adjustableColumn=True, rowSpacing=10, parent=form)
 
     cmds.text(
-        label="Offsets Editor: all TOG_offset_* groups live here.\n"
-              "Keys stay aligned in Graph Editor; offsets shift evaluation time.",
+        label="Create an offset group, then select the TOG_offset_* holder to edit.\n"
+              "Auto-sync is ON (no Refresh needed).",
         align="left",
     )
 
@@ -312,34 +315,28 @@ def show():
         command=_on_create_clicked,
     )
 
-    cmds.separator(style="in")
-
-    cmds.rowLayout(numberOfColumns=2, adjustableColumn=1, columnAlign2=("left", "right"))
-    cmds.text(label="Offsets:", align="left")
-    cmds.button(label="Refresh List", width=100, command=lambda *_: _refresh_group_list())
-    cmds.setParent("..")
-
-    _UI["group_list"] = cmds.textScrollList(
-        numberOfRows=8,
-        allowMultiSelection=False,
-        selectCommand=_on_group_list_select,
+    # NEW: destructive cleanup button
+    cmds.button(
+        label="Delete ALL Offsets (Restore Curves + Remove Nodes)",
+        height=28,
+        backgroundColor=(0.35, 0.25, 0.25),
+        command=_delete_all_offsets,
     )
 
     cmds.separator(style="in")
 
     _UI["holder_text"] = cmds.text(label="Editing: <none>", align="left")
 
-    # Editor row: -3 -1 [int] 0 +1 +3
-    row = cmds.rowLayout(numberOfColumns=6, adjustableColumn=3)
-    cmds.button(label="-3", width=50, command=lambda *_: _nudge_offset(-3))
-    cmds.button(label="-1", width=50, command=lambda *_: _nudge_offset(-1))
-    _UI["offset_int"] = cmds.intField(value=0, changeCommand=_on_offset_int_changed)
-    cmds.button(label="0", width=50, command=lambda *_: _apply_offset_int(0))
-    cmds.button(label="+1", width=50, command=lambda *_: _nudge_offset(+1))
-    cmds.button(label="+3", width=50, command=lambda *_: _nudge_offset(+3))
+    row = cmds.rowLayout(numberOfColumns=4, adjustableColumn=2)
+    cmds.button(label="-1", width=50, command=lambda *_: _nudge_offset(-1.0))
+    _UI["offset_field"] = cmds.floatField(value=0.0, precision=2, changeCommand=_on_offset_field_changed)
+    cmds.button(label="+1", width=50, command=lambda *_: _nudge_offset(+1.0))
     cmds.setParent("..")
 
-    cmds.text(label="Offset units: frames (f). Example chain: COG 0, Waist +1, Chest +2, Head +3.", align="left")
+    cmds.text(
+        label="Tip: Offsets are in frames. Example chain: COG 0, Waist +1, Chest +2, Head +3.",
+        align="left",
+    )
 
     cmds.formLayout(
         form,
@@ -348,7 +345,6 @@ def show():
     )
 
     _set_current_holder(None)
-    _refresh_group_list()
     _install_selection_scriptjob()
 
-    return WC_NAME
+    return wc
